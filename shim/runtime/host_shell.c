@@ -62,6 +62,7 @@ static int xpkg_shell_run(char **argv, int argc) {
 typedef struct word_desc {
     char *word;
     int flags;
+    struct word_desc *next;
 } WORD_DESC;
 typedef struct word_list {
     struct word_list *next;
@@ -82,7 +83,8 @@ static int XPKG_CAT(XPKG_CAP_NAME, _fn)(WORD_LIST *words) {
     /* bash 的参数是链表（word->next） */
     char *argv[XPKG_MAX_ARGS + 1];
     int argc = 0;
-    for (WORD_LIST *w = words ? words->word : NULL; w && argc < XPKG_MAX_ARGS; w = w->next) {
+    for (WORD_DESC *w = (words && words->word) ? words->word : NULL;
+         w && argc < XPKG_MAX_ARGS; w = w->next) {
         argv[argc++] = w->word;
     }
     argv[argc] = NULL;

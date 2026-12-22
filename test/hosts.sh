@@ -1,34 +1,77 @@
 #!/bin/sh
-# **逐个宿主验**（2026-12-21 定案的布局：各宿主独立目录、独立处理）。
+# **逐宿主加载**（通用）—— 加载那半是共享的，断言那半由**包**自己给。
 #
-# 用法：test/hosts.sh <dist 目录>
-#   例：test/hosts.sh 1.0.0-dev/dist/darwin.arm64.0
+# 用法：hosts.sh <dist 目录> <capability.json> <包测试目录>
+#   例：hosts.sh dist/darwin.arm64.0 1.0.0-dev/capability.json 1.0.0-dev/test
 #
-# 布局：
-#   bin/resvg                       上游的 CLI
-#   lib/libx_resvg.<ext>            我们的能力实现（core）
-#   lib/libresvg.<ext>              上游那份库
-#   include/                        头文件
-#   lib.<宿主>/<入口>               每宿主一份入口（名字按该宿主的规矩）
+# 包测试目录里要有：
+#   payload     载荷（文件）
+#   params      参数（每行一个；**可省** ⇒ 没有参数的能力就不用这个文件）
+#   assert.sh   断言：$1 = 输出文件（**原始字节**）⇒ 退出 0 = 过
 #
-# **入口怎么找到 core**：自己旁边 → 往上，每层试 <这一层>/ 与 <这一层>/lib/
-# ⇒ 本脚本**不给 core 设任何环境变量**；下面那些 env 是**宿主自己的搜索路径**
-# （PYTHONPATH / NODE_PATH / module_path / loader 路径），不是给我们的。
+# **为什么拆开**：加载那半（怎么按各宿主的规矩找到入口、怎么调）是**所有能力一样的**
+# ⇒ 住共享仓；断言那半（输出对不对）是**能力的事** ⇒ 归包。
 #
 # **三态**：✓ 过 · ✗ 不过 · – 跳过（宿主没装 ⇒ CI 上常见，不是失败）。
 #
-# 载荷：把一段 SVG 渲染成 PNG —— 验的是「输出是不是 PNG」（魔数 89504E47）。
+# **上游 CLI 不在这儿验**：各上游的用法千差万别 ⇒ 那是包自己的事。
 set -u
 
-D="${1:?usage: hosts.sh <dist dir>}"
+D="${1:?usage: hosts.sh <dist dir> <capability.json> <包测试目录>}"
+SPEC="${2:?usage: hosts.sh <dist dir> <capability.json> <包测试目录>}"
+CASE_DIR="${3:?usage: hosts.sh <dist dir> <capability.json> <包测试目录>}"
+
 # **绝对路径** —— macOS 的 dlopen 拒绝相对路径（enable -f / zmodload / .load 都撞）
 D="$(cd "$D" && pwd)"
+SPEC="$(cd "$(dirname "$SPEC")" && pwd)/$(basename "$SPEC")"
+CASE_DIR="$(cd "$CASE_DIR" && pwd)"
 
-SVG='<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>'
-PASS=0; FAIL=0; SKIP=0
-ok(){ printf "  ✓ %-8s %s\n" "$1" "$2"; PASS=$((PASS+1)); }
-no(){ printf "  ✗ %-8s %s\n" "$1" "$2"; FAIL=$((FAIL+1)); }
-sk(){ printf "  – %-8s %s\n" "$1" "$2"; SKIP=$((SKIP+1)); }
+PAYLOAD="$CASE_DIR/payload"
+ASSERT="$CASE_DIR/assert.sh"
+[ -f "$PAYLOAD" ] || { echo "缺 $PAYLOAD"; exit 2; }
+[ -f "$ASSERT" ] || { echo "缺 $ASSERT"; exit 2; }
+
+# —— 能力描述：名字、主槽位、形状、参数 ——
+read_cap() {
+    python3 - "$SPEC" "$1" <<'PYEOF'
+import json, sys
+spec = json.load(open(sys.argv[1]))
+what = sys.argv[2]
+slots = spec["slots"]
+primary = spec.get("primary", slots[0]["name"])
+slot = next((s for s in slots if s["name"] == primary), None)
+if what == "name":
+    print(spec["name"])
+elif what == "slot":
+    print(primary)
+elif what == "shape":
+    print(slot["in"], slot["out"])
+elif what == "params":
+    for p in slot.get("params", []):
+        print(p["name"])
+PYEOF
+}
+
+CAP="$(read_cap name)"
+SLOT="$(read_cap slot)"
+SHAPES="$(read_cap shape)"
+IN_SHAPE="${SHAPES%% *}"
+OUT_SHAPE="${SHAPES##* }"
+
+# 参数（每行一个；文件可省）
+PARAM_COUNT=0
+PARAMS=""
+PARAMS_SQL=""
+if [ -f "$CASE_DIR/params" ]; then
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        PARAM_COUNT=$((PARAM_COUNT + 1))
+        PARAMS="$PARAMS $line"
+        # SQL 里的字面量：单引号 doubled
+        esc=$(printf '%s' "$line" | sed "s/'/''/g")
+        PARAMS_SQL="$PARAMS_SQL, '$esc'"
+    done < "$CASE_DIR/params"
+fi
 
 # 平台后缀（入口的文件名）—— Windows 的 loader 路径是 PATH（平的），别的平台是各自的变量
 UNAME_S="$(uname -s)"
@@ -38,21 +81,33 @@ case "$UNAME_S" in
     *)                     SO=".so";    SHELL_EXT=".so";  LIBPATH_VAR="LD_LIBRARY_PATH" ;;
 esac
 
-# 入口文件（按**平台的规矩**，不是能力名硬编）
-SHELL_ENTRY="$D/lib.shell/resvg$SHELL_EXT"
-SQ_ENTRY="$D/lib.sqlite/x-resvg$SO"
+# 入口文件（按**平台的规矩**）
+SHELL_ENTRY="$D/lib.shell/$CAP$SHELL_EXT"
+SQ_ENTRY="$D/lib.sqlite/x-$CAP$SO"
+PY_ENTRY=""
+for f in "$D/lib.python/$CAP.abi3.so" "$D/lib.python/$CAP.pyd" "$D/lib.python/$CAP.so"; do
+    [ -f "$f" ] && PY_ENTRY="$f" && break
+done
 
-# MSYS 路径 → Windows 路径（给**原生程序**用：sqlite3 / node / duckdb 都不认 /d/a/…）
-winpath(){
-    if [ "$LIBPATH_VAR" = "PATH" ] && command -v cygpath >/dev/null 2>&1; then
-        cygpath -w "$1"
-    else
-        printf '%s' "$1"
-    fi
+PASS=0; FAIL=0; SKIP=0
+ok(){ printf "  ✓ %-8s %s\n" "$1" "$2"; PASS=$((PASS+1)); }
+no(){ printf "  ✗ %-8s %s\n" "$1" "$2"; FAIL=$((FAIL+1)); }
+sk(){ printf "  – %-8s %s\n" "$1" "$2"; SKIP=$((SKIP+1)); }
+
+# 失败时给点线索（压成一行，别刷屏）
+brief(){ printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+# runtime 的调试输出（XPKG_DEBUG=1）混在结果里 ⇒ 断言前先滤掉
+#
+# **必须对文件做**：输出可能是二进制（PNG）⇒ 走 shell 变量会把 NUL 吞掉（内容被截断）
+# **只在开了调试时才滤** —— grep 会给最后一行补一个换行 ⇒ 二进制内容会多 1 字节
+strip_debug_file(){
+    [ -n "${XPKG_DEBUG:-}" ] || return 0
+    grep -a -v '^xpkg: ' "$1" > "$1.tmp" 2>/dev/null
+    mv "$1.tmp" "$1"
 }
 
 # 把某个目录加进 loader 路径（Windows 是 PATH，平的；别的平台是自己的变量）
-with_lib(){   # 用法：with_lib <目录> <命令> [参数…]
+with_lib(){
     _d="$1"; shift
     if [ "$LIBPATH_VAR" = "PATH" ]; then
         env "PATH=$_d:$PATH" "$@"
@@ -61,161 +116,146 @@ with_lib(){   # 用法：with_lib <目录> <命令> [参数…]
     fi
 }
 
-# 失败时给点线索（压成一行，别刷屏）
-brief(){ printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+TMP="${TMPDIR:-/tmp}/xpkg-hosts.$$"
+mkdir -p "$TMP"
 
-# runtime 的调试输出（XPKG_DEBUG=1）混在结果里 ⇒ 断言前先滤掉
-# （**-a**：结果可能是 PNG 二进制 ⇒ grep 默认会说「binary file matches」然后什么都不吐）
-strip_debug(){ printf '%s' "$1" | grep -a -v '^xpkg: ' || true; }
+# 跑一个宿主：输出已经落在 $TMP/out.<host> ⇒ 用包的断言判
+check(){   # check <宿主名> <输出文件> [错误输出]
+    _host="$1"; _out="$2"; _err="${3:-}"
+    if [ ! -s "$_out" ]; then
+        no "$_host" "没有输出${_err:+：$(brief "$_err")}"
+        return
+    fi
+    if sh "$ASSERT" "$_out" >/dev/null 2>&1; then
+        ok "$_host" "✓（$(wc -c < "$_out" | tr -d ' ') 字节）"
+    else
+        no "$_host" "断言不过：$(sh "$ASSERT" "$_out" 2>&1 | brief)"
+    fi
+}
 
-echo "== 命令行（上游自己的）=="
-CLI=""
-for f in "$D/bin/resvg" "$D/bin/resvg.exe"; do
-    [ -f "$f" ] && CLI="$f" && break
-done
-if [ -n "$CLI" ]; then
-    # CI 下载的产物不带可执行位 ⇒ 先 chmod（本地构建出来的本来就有）
-    chmod +x "$CLI" 2>/dev/null || true
-    printf '%s' "$SVG" > /tmp/xpkg-t.svg
-    # 上游那份库在 lib/ —— exe 要在 loader 路径上找得到它
-    if with_lib "$D/lib" "$CLI" /tmp/xpkg-t.svg /tmp/xpkg-t.png >/dev/null 2>&1 \
-       && [ -s /tmp/xpkg-t.png ]; then
-        ok cli "PNG $(wc -c < /tmp/xpkg-t.png | tr -d ' ') 字节"
-    else no cli "跑不出 PNG"; fi
-else no cli "没有 CLI"; fi
+echo "== 能力 ${CAP}（主槽位 ${SLOT} · 载荷 ${IN_SHAPE} → 输出 ${OUT_SHAPE} · 参数 ${PARAM_COUNT} 个）=="
 
 echo "== bash（全路径 enable -f）=="
 if [ "$SO" = ".dll" ]; then
-    # MSYS/Git Bash 的 bash **没编 dlopen** ⇒ enable -f 用不了（宿主限制，不是我们的问题）
+    # MSYS/Git Bash 的 bash **没编 dlopen** ⇒ enable -f 用不了（宿主限制）
     sk bash "这个 bash 没编 dlopen（MSYS/Git Bash 就是这样）"
 elif ! command -v bash >/dev/null 2>&1; then sk bash "没装 bash"
 elif [ ! -f "$SHELL_ENTRY" ]; then no bash "没有入口（$SHELL_ENTRY）"
 else
-    out=$(printf '%s\n' "$SVG" | bash -c "enable -f '$SHELL_ENTRY' resvg && resvg" 2>&1)
-    out=$(strip_debug "$out")
-    o=$(printf '%s' "$out" | head -c 4 | od -An -tx1 | tr -d ' \n')
-    case "$o" in 89504e47) ok bash "PNG ✓";; *) no bash "$(brief "$out")";; esac
+    bash -c "enable -f '$SHELL_ENTRY' $CAP && $CAP$PARAMS" < "$PAYLOAD" \
+        > "$TMP/out.bash" 2>"$TMP/err"
+    strip_debug_file "$TMP/out.bash"
+    check bash "$TMP/out.bash" "$(cat "$TMP/err")"
 fi
 
 echo "== zsh（shell 内设 module_path，按名 zmodload）=="
 if [ "$SO" = ".dll" ]; then
-    # Windows 上那份入口只有 bash 段（zsh 的弱符号过不了 PE 链接）⇒ zsh 用不了
     sk zsh "Windows 的入口只有 bash 段（弱符号过不了 PE 链接）"
+elif ! command -v zsh >/dev/null 2>&1; then sk zsh "没装 zsh"
+elif [ ! -f "$SHELL_ENTRY" ] && [ ! -f "$D/lib.shell/$CAP.bundle" ]; then
+    no zsh "没有入口"
 else
-    # 入口：macOS 上**两个名字**（.so 给系统的 zsh，.bundle 给 brew 的 zsh）
-    have_shell=0
-    [ -f "$SHELL_ENTRY" ] && have_shell=1
-    [ -f "$D/lib.shell/resvg.bundle" ] && have_shell=1
-    if [ "$have_shell" -eq 0 ]; then
-        no zsh "没有入口（$SHELL_ENTRY）"
-    else
-        # **两种 zsh 都试**：它们要的模块后缀不同（编译期定的 DL_EXT）
-        seen=""
-        for zb in zsh /bin/zsh; do
-            zbin=$(command -v "$zb" 2>/dev/null) || continue
-            case " $seen " in *" $zbin "*) continue ;; esac
-            seen="$seen $zbin"
-            label="zsh"
-            [ "$zbin" != "$(command -v zsh)" ] && label="zsh($zbin)"
-            out=$(printf '%s\n' "$SVG" | "$zbin" -c "module_path=('$D/lib.shell'); zmodload resvg; resvg" 2>&1)
-            out=$(strip_debug "$out")
-            o=$(printf '%s' "$out" | head -c 4 | od -An -tx1 | tr -d ' \n')
-            case "$o" in 89504e47) ok "$label" "PNG ✓";; *) no "$label" "$(brief "$out")";; esac
-        done
-        [ -n "$seen" ] || sk zsh "没装 zsh"
-    fi
+    zsh -c "module_path=('$D/lib.shell'); zmodload $CAP; $CAP$PARAMS" < "$PAYLOAD" \
+        > "$TMP/out.zsh" 2>"$TMP/err"
+    strip_debug_file "$TMP/out.zsh"
+    check zsh "$TMP/out.zsh" "$(cat "$TMP/err")"
 fi
 
 echo "== python（PYTHONPATH，按名 import）=="
-PY_ENTRY=""
-for f in "$D/lib.python/resvg.abi3.so" "$D/lib.python/resvg.pyd" "$D/lib.python/resvg.so"; do
-    [ -f "$f" ] && PY_ENTRY="$f" && break
-done
 PY=""
 for c in python3 python; do command -v "$c" >/dev/null 2>&1 && { PY="$c"; break; }; done
 if [ -z "$PY" ]; then sk python "没装 python"
 elif [ -z "$PY_ENTRY" ]; then no python "没有入口（$D/lib.python/）"
 else
-    out=$(PYTHONPATH="$(winpath "$D/lib.python")" "$PY" -c "
-import resvg
-print(resvg.render_svg(b'''$SVG''')[:4].hex().upper())
-" 2>&1)
-    out=$(strip_debug "$out")
-    case "$out" in 89504E47*) ok python "PNG ✓（$(basename "$PY_ENTRY")）";;
-                  *) no python "$(brief "$out")";; esac
+    PYTHONPATH="$D/lib.python" "$PY" - "$PAYLOAD" "$CAP" "$SLOT" "$IN_SHAPE" $PARAMS \
+        > "$TMP/out.python" 2>"$TMP/err" <<'PYEOF'
+import sys
+path, cap, slot, in_shape = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+rest = sys.argv[5:]
+data = open(path, "rb").read()
+payload = data if in_shape == "bytes" else data.decode("utf-8")
+out = getattr(__import__(cap), slot)(payload, *rest)
+if isinstance(out, str):
+    out = out.encode("utf-8")
+sys.stdout.buffer.write(out)
+PYEOF
+    strip_debug_file "$TMP/out.python"
+    check python "$TMP/out.python" "$(cat "$TMP/err")"
 fi
 
 echo "== node（NODE_PATH，按名 require）=="
 if ! command -v node >/dev/null 2>&1; then sk node "没装 node"
-elif [ ! -f "$D/lib.node/resvg.node" ]; then no node "没有入口（$D/lib.node/）"
+elif [ ! -f "$D/lib.node/$CAP.node" ]; then no node "没有入口（$D/lib.node/）"
 else
-    out=$(NODE_PATH="$(winpath "$D/lib.node")" node -e "
-const r = require('resvg').render_svg(process.argv[1]);
-console.log((Buffer.isBuffer(r) ? 'buffer:' : 'notbuffer:') + Buffer.from(r).slice(0,4).toString('hex').toUpperCase());
-" "$SVG" 2>&1)
-    out=$(strip_debug "$out")
-    case "$out" in buffer:89504E47) ok node "PNG ✓（Buffer）";;
-                  *) no node "$(brief "$out")";; esac
+    NODE_PATH="$D/lib.node" node -e "
+const fs = require('fs');
+const path = process.argv[1], cap = process.argv[2], slot = process.argv[3], shape = process.argv[4];
+const rest = process.argv.slice(5);
+const data = fs.readFileSync(path);
+const payload = shape === 'bytes' ? data : data.toString('utf8');
+const r = require(cap)[slot](payload, ...rest);
+process.stdout.write(Buffer.isBuffer(r) ? r : Buffer.from(String(r), 'utf8'));
+" "$PAYLOAD" "$CAP" "$SLOT" "$IN_SHAPE" $PARAMS > "$TMP/out.node" 2>"$TMP/err"
+    strip_debug_file "$TMP/out.node"
+    check node "$TMP/out.node" "$(cat "$TMP/err")"
 fi
 
 echo "== lua（package.cpath，按名 require）=="
 if [ "$SO" = ".dll" ]; then sk lua "Windows 不编 lua 桥（未定义符号过不了 PE 链接）"
 elif ! command -v lua >/dev/null 2>&1; then sk lua "没装 lua"
-elif [ ! -f "$D/lib.lua/resvg.so" ]; then no lua "没有入口（$D/lib.lua/）"
+elif [ ! -f "$D/lib.lua/$CAP.so" ]; then no lua "没有入口（$D/lib.lua/）"
 else
-    out=$(lua -e "package.cpath = '$D/lib.lua/?.so'; local m = require('resvg'); local p = m.render_svg([[$SVG]]); local b = {string.byte(p,1,4)}; print(b[1]..','..b[2]..','..b[3]..','..b[4])" 2>&1)
-    out=$(strip_debug "$out")
-    case "$out" in 137,80,78,71) ok lua "PNG ✓";; *) no lua "$(brief "$out")";; esac
+    lua - "$PAYLOAD" "$CAP" "$SLOT" "$IN_SHAPE" "$D/lib.lua" $PARAMS \
+        > "$TMP/out.lua" 2>"$TMP/err" <<'LUAEOF'
+local path, cap, slot, shape, cpath = ...
+local f = assert(io.open(path, "rb"))
+local data = f:read("*a")
+f:close()
+package.cpath = cpath .. "/?.so"
+local payload = data
+if shape ~= "bytes" then payload = data end
+local out = require(cap)[slot](payload, ...)
+if type(out) == "string" then out = out end
+io.write(out)
+LUAEOF
+    strip_debug_file "$TMP/out.lua"
+    check lua "$TMP/out.lua" "$(cat "$TMP/err")"
 fi
 
 echo "== duckdb（LOAD 全路径；2.0 起要 .duckdb_extension 与 -unsigned）=="
 DUCK="${DUCKDB:-duckdb}"
 if ! command -v "$DUCK" >/dev/null 2>&1; then sk duckdb "没装 duckdb（DUCKDB=<路径> 可指定）"
-elif [ ! -f "$D/lib.duckdb/resvg.duckdb_extension" ]; then no duckdb "没有入口（$D/lib.duckdb/）"
+elif [ ! -f "$D/lib.duckdb/$CAP.duckdb_extension" ]; then no duckdb "没有入口（$D/lib.duckdb/）"
 else
-    out=$("$DUCK" -no-agent -unsigned -noheader -list -c \
-        "LOAD '$(winpath "$D/lib.duckdb/resvg.duckdb_extension")'; select hex(render_svg('$SVG'));" 2>&1)
-    o=$(printf '%s' "$out" | tail -1 | cut -c1-8)
-    case "$o" in 89504E47*) ok duckdb "PNG ✓（$("$DUCK" --version 2>/dev/null | head -1)）";;
-                  *) no duckdb "$(brief "$out")";; esac
+    # duckdb 的 COPY **会多加一个换行** ⇒ 断言前去掉（统一各宿主给的是原始字节）
+    "$DUCK" -no-agent -unsigned -noheader -list -c \
+        "LOAD '$D/lib.duckdb/$CAP.duckdb_extension';
+         COPY (SELECT $SLOT(read_text('$PAYLOAD')$PARAMS_SQL)) TO '$TMP/out.duckdb'
+           (FORMAT csv, QUOTE '', ESCAPE '');" >/dev/null 2>"$TMP/err"
+    if [ -f "$TMP/out.duckdb" ]; then
+        printf '%s' "$(cat "$TMP/out.duckdb")" > "$TMP/out.duckdb.tmp"
+        mv "$TMP/out.duckdb.tmp" "$TMP/out.duckdb"
+    fi
+    check duckdb "$TMP/out.duckdb" "$(cat "$TMP/err")"
 fi
 
-echo "== sqlite（loader 路径，按名 .load x-resvg）=="
-if ! command -v sqlite3 >/dev/null 2>&1 && [ -z "$PY" ]; then sk sqlite "没装 sqlite3"
+echo "== sqlite（loader 路径，按名 .load）=="
+if ! command -v sqlite3 >/dev/null 2>&1; then sk sqlite "没装 sqlite3"
 elif [ ! -f "$SQ_ENTRY" ]; then no sqlite "没有入口（$SQ_ENTRY）"
 else
-    # **有些 sqlite3 没有 `.load`**（Apple 的系统 sqlite3 与 brew 的都关了
-    # load_extension）⇒ 那就用 python 的 sqlite3 模块验同一件事
-    if command -v sqlite3 >/dev/null 2>&1 \
-       && printf ".help load\n" | sqlite3 2>&1 | grep -q "load FILE"; then
-        out=$(strip_debug "$(printf ".load x-resvg\nselect hex(substr(render_svg('%s'),1,4));\n" "$SVG" \
-            | with_lib "$D/lib.sqlite" sqlite3 2>&1)")
-        o=$(printf '%s' "$out" | head -1)
-        case "$o" in 89504E47) ok sqlite "PNG ✓（按名 .load x-resvg）";;
-                      *) no sqlite "$(brief "$out")";; esac
-        # 全路径也要通（不经 loader 路径）
-        out=$(strip_debug "$(printf ".load '%s'\nselect hex(substr(render_svg('%s'),1,4));\n" "$(winpath "$SQ_ENTRY")" "$SVG" | sqlite3 2>&1)")
-        o=$(printf '%s' "$out" | head -1)
-        case "$o" in 89504E47) ok sqlite "PNG ✓（全路径）";;
-                      *) no sqlite "全路径：$(brief "$out")";; esac
-    elif [ -n "$PY" ]; then
-        out=$("$PY" - "$SQ_ENTRY" "$SVG" 2>&1 <<'PYEOF'
-import sqlite3, sys
-path, svg = sys.argv[1], sys.argv[2]
-c = sqlite3.connect(":memory:")
-c.enable_load_extension(True)
-c.load_extension(path)
-print(c.execute("select hex(substr(render_svg(?),1,4))", (svg,)).fetchone()[0])
-PYEOF
-)
-        out=$(strip_debug "$out")
-        case "$out" in 89504E47*) ok sqlite "PNG ✓（这个 sqlite3 没有 .load ⇒ 用 python 的 sqlite3 模块验）";;
-                      *) no sqlite "$(brief "$out")";; esac
-    else
-        sk sqlite "这个 sqlite3 没有 .load，也没有 python 可用"
-    fi
+    # writefile ⇒ 输出落成文件（原始字节）；readfile ⇒ 载荷从文件读（免得引号地狱）
+    # **输出是 bytes 时要 cast 成 blob** —— 否则 sqlite 把二进制当文本（内嵌 NUL 就毁了）
+    OUT_CAST=""
+    [ "$OUT_SHAPE" = "bytes" ] && OUT_CAST="cast("
+    OUT_CAST_END=""
+    [ "$OUT_SHAPE" = "bytes" ] && OUT_CAST_END=" as blob)"
+    printf ".load x-%s\nselect writefile('%s', %s%s(cast(readfile('%s') as text)%s)%s);\n" \
+        "$CAP" "$TMP/out.sqlite" "$OUT_CAST" "$SLOT" "$PAYLOAD" "$PARAMS_SQL" "$OUT_CAST_END" \
+        | with_lib "$D/lib.sqlite" sqlite3 >/dev/null 2>"$TMP/err"
+    check sqlite "$TMP/out.sqlite" "$(cat "$TMP/err")"
 fi
 
 echo
 echo "过 $PASS 个，败 $FAIL 个，跳过 $SKIP 个"
+rm -rf "$TMP"
 [ "$FAIL" -eq 0 ]

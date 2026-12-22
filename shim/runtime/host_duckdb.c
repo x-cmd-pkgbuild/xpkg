@@ -35,7 +35,7 @@ DUCKDB_EXTENSION_GLOBAL
         /* 参数（abi 2）：第 1.. 列是文本参数 */                                          \
         const xpkg_slot *s = xpkg_rt_slot(#name);                                        \
         uint32_t need = s ? s->param_count : 0;                                          \
-        duckdb_vector *pvec[XPKG_MAX_ARGS];                                              \
+        duckdb_vector pvec[XPKG_MAX_ARGS];                                               \
         duckdb_string_t *pstr[XPKG_MAX_ARGS];                                            \
         for (uint32_t i = 0; i < need && i < XPKG_MAX_ARGS; i++) {                       \
             pvec[i] = duckdb_data_chunk_get_vector(input, (idx_t)(i + 1));                \
