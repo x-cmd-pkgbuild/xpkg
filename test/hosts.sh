@@ -95,7 +95,8 @@ no(){ printf "  ✗ %-8s %s\n" "$1" "$2"; FAIL=$((FAIL+1)); }
 sk(){ printf "  – %-8s %s\n" "$1" "$2"; SKIP=$((SKIP+1)); }
 
 # 失败时给点线索（压成一行，别刷屏）
-brief(){ printf '%s' "$1" | tr '\n' ' ' | cut -c1-300; }
+# 传参就折那个参数；不传就从 stdin 读（两种用法都要能）
+brief(){ if [ $# -gt 0 ]; then printf '%s' "$1"; else cat; fi | tr '\n' ' ' | cut -c1-300; }
 # runtime 的调试输出（XPKG_DEBUG=1）混在结果里 ⇒ 断言前先滤掉
 #
 # **必须对文件做**：输出可能是二进制（PNG）⇒ 走 shell 变量会把 NUL 吞掉（内容被截断）
@@ -228,13 +229,20 @@ if ! command -v "$DUCK" >/dev/null 2>&1; then sk duckdb "没装 duckdb（DUCKDB=
 elif [ ! -f "$D/lib.duckdb/$CAP.duckdb_extension" ]; then no duckdb "没有入口（$D/lib.duckdb/）"
 else
     # duckdb 的 COPY **会多加一个换行** ⇒ 断言前去掉（统一各宿主给的是原始字节）
+    # 载荷：duckdb 的 read_text / read_blob 是**表函数** ⇒ 放 FROM 里（内容字节精确）
+    # 输出：duckdb 的 COPY 是 **CSV** ⇒ 二进制会被转义 ⇒ 走 encode()（base64）再解回来
+    if [ "$IN_SHAPE" = "bytes" ]; then SRC="read_blob('$PAYLOAD')"; else SRC="read_text('$PAYLOAD')"; fi
     "$DUCK" -no-agent -unsigned -noheader -list -c \
         "LOAD '$D/lib.duckdb/$CAP.duckdb_extension';
-         COPY (SELECT $SLOT(read_text('$PAYLOAD')$PARAMS_SQL)) TO '$TMP/out.duckdb'
-           (FORMAT csv, QUOTE '', ESCAPE '');" >/dev/null 2>"$TMP/err"
-    if [ -f "$TMP/out.duckdb" ]; then
-        printf '%s' "$(cat "$TMP/out.duckdb")" > "$TMP/out.duckdb.tmp"
-        mv "$TMP/out.duckdb.tmp" "$TMP/out.duckdb"
+         COPY (SELECT to_base64(cast($SLOT(t.content$PARAMS_SQL) as blob)) FROM $SRC t)
+           TO '$TMP/out.duckdb.b64' (FORMAT csv, QUOTE '', ESCAPE '', HEADER false);" \
+        >/dev/null 2>"$TMP/err"
+    if [ -f "$TMP/out.duckdb.b64" ]; then
+        # 去掉 COPY 加的那一个换行，再 base64 解码 ⇒ 字节精确
+        head -c -1 "$TMP/out.duckdb.b64" > "$TMP/out.duckdb.b64.tmp" 2>/dev/null \
+            || cp "$TMP/out.duckdb.b64" "$TMP/out.duckdb.b64.tmp"
+        python3 -c "import base64,sys; open(sys.argv[2],'wb').write(base64.b64decode(open(sys.argv[1],'rb').read()))" \
+            "$TMP/out.duckdb.b64.tmp" "$TMP/out.duckdb"
     fi
     check duckdb "$TMP/out.duckdb" "$(cat "$TMP/err")"
 fi
