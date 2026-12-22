@@ -1,0 +1,49 @@
+#!/bin/sh
+# 在 **Linux 容器**里逐宿主验（arm64 / x64）—— 本机是 macOS，Linux 的产物只能这样验。
+#
+# 用法：test/container.sh <dist 目录> [平台]
+#   例：test/container.sh dist/linux.arm64.zig
+#       test/container.sh dist/linux.x64.zig linux/amd64
+#
+# 容器里装齐宿主：bash / zsh / sqlite3 / python3 / node / lua5.4 / duckdb 2.x，
+# 然后跑 test/hosts.sh（同一套断言，只是换了个环境）。
+#
+# duckdb 的 CLI 在**宿主侧**先下好（GitHub 的下载在容器里经常抖），再挂进去。
+set -eu
+
+D="${1:?usage: container.sh <dist dir> [platform]}"
+PLATFORM="${2:-linux/arm64}"
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+D="$(cd "$D" && pwd)"
+DUCK_VER="${DUCK_VER:-v2.0.1}"
+
+case "$PLATFORM" in
+    linux/arm64) DUCK_ASSET="duckdb-cli-linux-arm64.tar.gz" ;;
+    *)          DUCK_ASSET="duckdb-cli-linux-amd64.tar.gz" ;;
+esac
+
+CACHE="${TMPDIR:-/tmp}/xpkg-duckdb-cache"
+mkdir -p "$CACHE"
+if [ ! -x "$CACHE/duckdb" ]; then
+    echo "==> 取 duckdb ${DUCK_VER}（${DUCK_ASSET}）"
+    ( cd "$CACHE" && gh release download "$DUCK_VER" --repo duckdb/duckdb \
+        --pattern "$DUCK_ASSET" --skip-existing >/dev/null 2>&1 ) || true
+    if [ -f "$CACHE/$DUCK_ASSET" ]; then
+        ( cd "$CACHE" && tar xzf "$DUCK_ASSET" )
+    fi
+fi
+
+docker run --rm --platform "$PLATFORM" \
+    -v "$D:/pkg:ro" -v "$HERE:/test:ro" -v "$CACHE:/duck:ro" \
+    public.ecr.aws/docker/library/ubuntu:24.04 bash -c "
+set -e
+apt-get update -qq >/dev/null
+apt-get install -y -qq zsh sqlite3 lua5.4 nodejs python3 >/dev/null
+
+# duckdb 的 CLI（宿主侧下好挂进来的）
+if [ -x /duck/duckdb ]; then
+    cp /duck/duckdb /usr/local/bin/duckdb && chmod +x /usr/local/bin/duckdb
+fi
+
+sh /test/hosts.sh /pkg
+"
