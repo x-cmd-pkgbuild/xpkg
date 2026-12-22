@@ -117,8 +117,12 @@ static int napi_resolve(void) {
         }                                                                                \
         /* 参数（abi 2）：argv[1..] 是文本参数 */                                         \
         xpkg_arg args[XPKG_MAX_ARGS];                                                    \
+        /* **参数的缓冲要在循环外** —— 声明在循环里的话，循环一结束那块栈就被复用， \
+         * core 读到的是垃圾（实测：参数变成了空串） */                                  \
+        char pbufs[XPKG_MAX_ARGS][256];                                                  \
         uint32_t argc2 = 0;                                                              \
-        for (uint32_t i = 1; i < need && i < XPKG_MAX_ARGS; i++) {                       \
+        /* 参数是 argv[1..need] ⇒ i 从 1 到 need（含）*/                                 \
+        for (uint32_t i = 1; i <= need && i < XPKG_MAX_ARGS; i++) {                      \
             napi_valuetype pt;                                                           \
             size_t plen = 0;                                                             \
             if (p_typeof(env, argv[i], &pt) != napi_ok || pt != napi_string) {           \
@@ -126,11 +130,13 @@ static int napi_resolve(void) {
                 p_throw_error(env, NULL, XPKG_CAP_STR ".#name: 参数必须是字符串");         \
                 return NULL;                                                              \
             }                                                                            \
-            if (p_get_value_string_utf8(env, argv[i], NULL, 0, &plen) != napi_ok) break; \
-            char *pv = (char *)malloc(plen + 1);                                         \
-            if (!pv) { free(in); return NULL; }                                          \
-            if (p_get_value_string_utf8(env, argv[i], pv, plen + 1, &plen) != napi_ok) { \
-                free(pv); free(in); return NULL;                                         \
+            /* **参数用栈上缓冲**：napi 的 get_value_string_utf8 **不接受 NULL 缓冲** \
+             * （先问长度会报错 ⇒ 参数会被悄悄丢掉） */                                  \
+            char *pv = pbufs[argc2];                                                     \
+            if (p_get_value_string_utf8(env, argv[i], pv, sizeof pbufs[0], &plen) != napi_ok) { \
+                free(in);                                                                \
+                p_throw_error(env, NULL, XPKG_CAP_STR ".#name: 参数读不出来");           \
+                return NULL;                                                             \
             }                                                                            \
             args[argc2].data = pv;                                                       \
             args[argc2].len = plen;                                                      \
@@ -140,12 +146,10 @@ static int napi_resolve(void) {
         char *out = NULL;                                                                \
         size_t outlen = 0;                                                               \
         if (xpkg_rt_call(#name, args, argc2, in, got, &out, &outlen) != 0) {             \
-            for (uint32_t i = 0; i < argc2; i++) free((void *)args[i].data);              \
             free(in);                                                                     \
             p_throw_error(env, NULL, XPKG_CAP_STR ".#name: 调用失败");                     \
             return NULL;                                                                  \
         }                                                                                \
-        for (uint32_t i = 0; i < argc2; i++) free((void *)args[i].data);                  \
         free(in);                                                                         \
         napi_value r = NULL;                                                              \
         napi_status st;                                                                   \

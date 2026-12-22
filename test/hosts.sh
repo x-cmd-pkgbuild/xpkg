@@ -206,7 +206,8 @@ if [ "$SO" = ".dll" ]; then sk lua "Windows 不编 lua 桥（未定义符号过�
 elif ! command -v lua >/dev/null 2>&1; then sk lua "没装 lua"
 elif [ ! -f "$D/lib.lua/$CAP.so" ]; then no lua "没有入口（$D/lib.lua/）"
 else
-    lua - "$PAYLOAD" "$CAP" "$SLOT" "$IN_SHAPE" "$D/lib.lua" $PARAMS \
+    # **lua 的 `...` 是脚本后面的全部参数** ⇒ 参数改走环境变量（XPKG_PARAMS）
+    XPKG_PARAMS="$PARAMS" lua - "$PAYLOAD" "$CAP" "$SLOT" "$IN_SHAPE" "$D/lib.lua" \
         > "$TMP/out.lua" 2>"$TMP/err" <<'LUAEOF'
 local path, cap, slot, shape, cpath = ...
 local f = assert(io.open(path, "rb"))
@@ -215,8 +216,14 @@ f:close()
 package.cpath = cpath .. "/?.so"
 local payload = data
 if shape ~= "bytes" then payload = data end
-local out = require(cap)[slot](payload, ...)
-if type(out) == "string" then out = out end
+-- 参数：从环境变量来（`...` 里是脚本的全部参数 ⇒ 不能直接用）
+local rest = {}
+local p = os.getenv("XPKG_PARAMS")
+if p and p ~= "" then
+    for w in string.gmatch(p, "%S+") do rest[#rest + 1] = w end
+end
+local unpack = unpack or table.unpack   -- 5.1 是 unpack，5.2+ 是 table.unpack
+local out = require(cap)[slot](payload, unpack(rest))
 io.write(out)
 LUAEOF
     strip_debug_file "$TMP/out.lua"
@@ -232,9 +239,15 @@ else
     # 载荷：duckdb 的 read_text / read_blob 是**表函数** ⇒ 放 FROM 里（内容字节精确）
     # 输出：duckdb 的 COPY 是 **CSV** ⇒ 二进制会被转义 ⇒ 走 encode()（base64）再解回来
     if [ "$IN_SHAPE" = "bytes" ]; then SRC="read_blob('$PAYLOAD')"; else SRC="read_text('$PAYLOAD')"; fi
+    # 输出是 text 时：duckdb 的 cast(… as blob) **不接非 ASCII** ⇒ 走 encode()（str→blob）
+    if [ "$OUT_SHAPE" = "bytes" ]; then
+        OUT_EXPR="cast($SLOT(t.content$PARAMS_SQL) as blob)"
+    else
+        OUT_EXPR="encode($SLOT(t.content$PARAMS_SQL))"
+    fi
     "$DUCK" -no-agent -unsigned -noheader -list -c \
         "LOAD '$D/lib.duckdb/$CAP.duckdb_extension';
-         COPY (SELECT to_base64(cast($SLOT(t.content$PARAMS_SQL) as blob)) FROM $SRC t)
+         COPY (SELECT to_base64($OUT_EXPR) FROM $SRC t)
            TO '$TMP/out.duckdb.b64' (FORMAT csv, QUOTE '', ESCAPE '', HEADER false);" \
         >/dev/null 2>"$TMP/err"
     if [ -f "$TMP/out.duckdb.b64" ]; then
